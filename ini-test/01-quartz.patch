@@ -1,0 +1,21 @@
+--- a/meson.build
++++ b/meson.build
+@@ -2,7 +2,7 @@
+     ['c'],
+     license : 'BSD-3-Clause',
+     version : '58',
+-    default_options : ['cpp_std=c++11']
++    default_options : ['with_INIReader=false', 'distro_install=false', 'max_line_length=20']
+ )
+ 
+ #### options ####
+@@ -127,3 +127,5 @@
+         compile_args : extra_args
+     )
+ endif
++
++executable('ini-test', 'tests/unittest_string.c', dependencies: inih_dep)
+--- /dev/null
++++ b/app.imports
+@@ -0,0 +1 @@
++out terminal 1 write required

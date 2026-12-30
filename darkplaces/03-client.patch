@@ -1,0 +1,523 @@
+diff --git a/Makefile b/Makefile
+index 587f490..8b32aa1 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,7 @@
+ include makefile.inc
+ objects := $(OBJ_COMMON) $(OBJ_MENU) $(OBJ_SND_COMMON) cap_avi.o cap_ogg.o builddate.o \
+            thread_quartz.o sys_quartz.o snd_quartz.o vid_null.o check-headless.o
+-quartz_flags := -DQUARTZ_CHECK -DNO_BUILD_TIMESTAMPS -DCONFIG_MENU -DCONFIG_VIDEO_CAPTURE \
++quartz_flags := -DQUARTZ_CHECK -DQUARTZ_INFLATE -DNO_BUILD_TIMESTAMPS -DCONFIG_MENU -DCONFIG_VIDEO_CAPTURE \
+                 -std=gnu11 -U__linux__ -U__linux -Ulinux -U__unix__ -U__unix \
+                 -Werror=implicit-function-declaration -I.
+ 
+@@ -9,3 +9,8 @@ darkplaces: $(addprefix q-,$(objects))
+ 	$(CC) -Wl,--wrap=Host_Shutdown $^ $(LDFLAGS) -o $@
+ q-%.o: %.c
+ 	$(CC) $(CFLAGS) $(quartz_flags) -c $< -o $@
++
++xonotic: $(addprefix c-,$(filter-out vid_null.o check-headless.o,$(objects))) c-vid_quartz.o
++	$(CC) $^ $(LDFLAGS) -o $@
++c-%.o: %.c
++	$(CC) $(CFLAGS) $(filter-out -DQUARTZ_CHECK,$(quartz_flags)) -c $< -o $@
+diff --git a/app.imports b/app.imports
+index 3790441..cf0bce3 100644
+--- a/app.imports
++++ b/app.imports
+@@ -1,3 +1,7 @@
+ out terminal 1 write required
+ time clock 1 read required
+ assets directory 1 read required
++screen display 1 duplex optional
++controls input 1 duplex optional
++sound audio 1 write optional
++saves directory 1 edit optional
+diff --git a/fs.c b/fs.c
+index b78cec3..928fcf7 100644
+--- a/fs.c
++++ b/fs.c
+@@ -465,6 +465,31 @@ PRIVATE FUNCTIONS - PK3 HANDLING
+ =============================================================================
+ */
+ 
++#ifdef QUARTZ_INFLATE
++#include <quartz_inflate.h>
++static int qz_inflateInit2(z_stream *s, int bits) {
++    if (bits != -MAX_WBITS) return Z_STREAM_ERROR;
++    s->state = quartz_inflate_open();
++    return s->state ? Z_OK : Z_MEM_ERROR;
++}
++static void qz_inflateReset(z_stream *s) {
++    quartz_inflate_reset(s->state);
++    s->total_in = s->total_out = 0;
++}
++static void qz_inflateEnd(z_stream *s) {
++    quartz_inflate_close(s->state);
++    s->state = NULL;
++}
++static int qz_inflate(z_stream *s, int flush) {
++    unsigned in = s->avail_in, out = s->avail_out;
++    int status = quartz_inflate(s->state, s->next_in, &s->avail_in, s->next_out, &s->avail_out);
++    s->total_in += in - s->avail_in;
++    s->total_out += out - s->avail_out;
++    s->next_in += in - s->avail_in;
++    s->next_out += out - s->avail_out;
++    return in == s->avail_in && out == s->avail_out && status == Z_OK ? Z_BUF_ERROR : status;
++}
++#else
+ #ifndef LINK_TO_ZLIB
+ // Functions exported from zlib
+ #if defined(WIN32) && defined(ZLIB_USES_WINAPI)
+@@ -505,6 +530,7 @@ static dllfunction_t zlibfuncs[] =
+ /// Handle for Zlib DLL
+ static dllhandle_t zlib_dll = NULL;
+ #endif
++#endif
+ 
+ #ifdef WIN32
+ static HRESULT (WINAPI *qSHGetFolderPath) (HWND hwndOwner, int nFolder, HANDLE hToken, DWORD dwFlags, LPWSTR pszPath);
+@@ -564,7 +590,7 @@ Unload the Zlib DLL
+ */
+ static void PK3_CloseLibrary (void)
+ {
+-#ifndef LINK_TO_ZLIB
++#if !defined(LINK_TO_ZLIB) && !defined(QUARTZ_INFLATE)
+ 	Sys_FreeLibrary (&zlib_dll);
+ #endif
+ }
+@@ -579,7 +605,7 @@ Try to load the Zlib DLL
+ */
+ static qbool PK3_OpenLibrary (void)
+ {
+-#ifdef LINK_TO_ZLIB
++#if defined(LINK_TO_ZLIB) || defined(QUARTZ_INFLATE)
+ 	return true;
+ #else
+ 	const char* dllnames [] =
+@@ -618,7 +644,7 @@ See if zlib is available
+ */
+ qbool FS_HasZlib(void)
+ {
+-#ifdef LINK_TO_ZLIB
++#if defined(LINK_TO_ZLIB) || defined(QUARTZ_INFLATE)
+ 	return true;
+ #else
+ 	PK3_OpenLibrary(); // to be safe
+@@ -2515,7 +2541,7 @@ static qfile_t *FS_OpenPackedFile (pack_t* pack, int pack_ind)
+ 		if (!PK3_GetTrueFileOffset (pfile, pack))
+ 			return NULL;
+ 
+-#ifndef LINK_TO_ZLIB
++#if !defined(LINK_TO_ZLIB) && !defined(QUARTZ_INFLATE)
+ 	// No Zlib DLL = no compressed files
+ 	if (!zlib_dll && (pfile->flags & PACKFILE_FLAG_DEFLATED))
+ 	{
+@@ -4165,6 +4191,10 @@ int FS_CRCFile(const char *filename, size_t *filesizepointer)
+ 
+ unsigned char *FS_Deflate(const unsigned char *data, size_t size, size_t *deflated_size, int level, mempool_t *mempool)
+ {
++#ifdef QUARTZ_INFLATE
++    *deflated_size = 0;
++    return NULL; // encoding is unavailable
++#else
+ 	z_stream strm;
+ 	unsigned char *out = NULL;
+ 	unsigned char *tmp;
+@@ -4239,6 +4269,7 @@ unsigned char *FS_Deflate(const unsigned char *data, size_t size, size_t *deflat
+ 	Mem_Free(tmp);
+ 
+ 	return out;
++#endif
+ }
+ 
+ static void AssertBufsize(sizebuf_t *buf, int length)
+@@ -4268,7 +4299,7 @@ unsigned char *FS_Inflate(const unsigned char *data, size_t size, size_t *inflat
+ 	sizebuf_t outbuf;
+ 
+ 	*inflated_size = 0;
+-#ifndef LINK_TO_ZLIB
++#if !defined(LINK_TO_ZLIB) && !defined(QUARTZ_INFLATE)
+ 	if(!zlib_dll)
+ 		return NULL;
+ #endif
+diff --git a/host.c b/host.c
+index 031841c..63916e4 100644
+--- a/host.c
++++ b/host.c
+@@ -333,6 +333,10 @@ void Host_LockSession(void)
+ 	if(locksession_run)
+ 		return;
+ 	locksession_run = true;
++	// The quartz launcher holds the private profile volume exclusively for
++	// the session. Other user directories still require advisory locking.
++	if (!strcmp(fs_userdir, "saves/"))
++		return;
+ 	if(locksession.integer != 0 && !Sys_CheckParm("-readonly"))
+ 	{
+ 		char vabuf[1024];
+diff --git a/sys_quartz.c b/sys_quartz.c
+index e3ed429..2ef0bb4 100644
+--- a/sys_quartz.c
++++ b/sys_quartz.c
+@@ -1,6 +1,7 @@
+ // The hook names belong to DarkPlaces. No SDL library is linked.
+ #include "darkplaces.h"
+ #include <time.h>
++#include <dirent.h>
+ #include <sys/time.h>
+ 
+ qbool sys_supportsdlgetticks = true;
+@@ -24,6 +25,12 @@ int main(void) {
+ #ifdef QUARTZ_CHECK
+         "-dedicated", "-readonly", "+quit",
+ #endif
+-        NULL};
+-    return Sys_Main(sizeof args / sizeof args[0] - 1, args);
++        NULL, NULL};
++    int count = sizeof args / sizeof args[0] - 2;
++#ifndef QUARTZ_CHECK
++    DIR *profile = opendir("saves");
++    if (profile) closedir(profile);
++    else args[count++] = "-readonly";
++#endif
++    return Sys_Main(count, args);
+ }
+diff --git a/vid_quartz.c b/vid_quartz.c
+new file mode 100644
+index 0000000..5800bcd
+--- /dev/null
++++ b/vid_quartz.c
+@@ -0,0 +1,333 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "quakedef.h"
++#include <quartz.h>
++extern int quartz_gl_open(int, int), quartz_gl_present(void);
++extern void quartz_gl_close(void);
++extern int quartz_gl_provider(void);
++extern void *quartz_gl_proc(const char *);
++
++int cl_available = true;
++qbool vid_supportrefreshrate = false;
++static qbool opened, captured, provider;
++static unsigned buttons, shifts;
++static int dx, dy;
++
++void VID_Init(void) {}
++void VID_Shutdown(void) {
++    if (captured) quartz_capture(0);
++    if (opened) quartz_gl_close();
++    opened = captured = vid_activewindow = false;
++    buttons = shifts = dx = dy = 0;
++}
++void VID_Finish(void) {
++    if (opened && quartz_gl_present()) Sys_Error("Quartz display lost");
++}
++vid_mode_t VID_GetDesktopMode(void) {
++    struct quartz_mode m;
++    if (quartz_mode(&m)) Sys_Error("Missing Quartz display");
++    return (vid_mode_t){.width=m.width, .height=m.height, .bpp=32,
++                         .pixelheight_num=1, .pixelheight_denom=1};
++}
++size_t VID_ListModes(vid_mode_t *modes, size_t count) {
++    if (!count) return 0;
++    modes[0] = VID_GetDesktopMode();
++    return 1;
++}
++qbool VID_InitMode(const viddef_mode_t *request) {
++    vid_mode_t m = VID_GetDesktopMode();
++    if (quartz_gl_open(m.width, m.height)) return false;
++    opened = vid_activewindow = true;
++    vid_hidden = false;
++    vid.mode = *request;
++    vid.mode.width = m.width;
++    vid.mode.height = m.height;
++    vid.mode.bitsperpixel = m.bpp;
++    vid.mode.fullscreen = vid.mode.desktopfullscreen = false;
++    vid.mode.refreshrate = 0;
++    in_windowmouse_x = m.width / 2;
++    in_windowmouse_y = m.height / 2;
++    provider = quartz_gl_provider() == 0;
++    GL_InitFunctions();
++    GL_Setup();
++    return true;
++}
++extern const GLubyte* (*qglGetStringi)(GLenum, GLuint);
++qbool GL_ExtensionSupported(const char *name) {
++    GLint count = 0;
++    if (!qglGetStringi || !qglGetIntegerv) return false;
++    qglGetIntegerv(GL_NUM_EXTENSIONS, &count);
++    for (int i=0; i<count; ++i) {
++        const char *ext = (const char *)qglGetStringi(GL_EXTENSIONS, i);
++        if (ext && !strcmp(name, ext)) return true;
++    }
++    return false;
++}
++void *GL_GetProcAddress(const char *name) {
++    if (provider) return quartz_gl_proc(name);
++#define PROC(fn) do { extern typeof(*q##fn) fn; if (!strcmp(name, #fn)) return fn; } while (0)
++    PROC(glActiveTexture);
++    PROC(glAttachShader);
++    PROC(glBeginQuery);
++    PROC(glBindAttribLocation);
++    PROC(glBindBuffer);
++    PROC(glBindBufferBase);
++    PROC(glBindBufferRange);
++    PROC(glBindFragDataLocation);
++    PROC(glBindFramebuffer);
++    PROC(glBindRenderbuffer);
++    PROC(glBindTexture);
++    PROC(glBindVertexArray);
++    PROC(glBlendEquation);
++    PROC(glBlendFunc);
++    PROC(glBlendFuncSeparate);
++    PROC(glBlitFramebuffer);
++    PROC(glBufferData);
++    PROC(glBufferSubData);
++    PROC(glCheckFramebufferStatus);
++    PROC(glClear);
++    PROC(glClearColor);
++    PROC(glClearDepth);
++    PROC(glClearStencil);
++    PROC(glColorMask);
++    PROC(glCompileShader);
++    PROC(glCompressedTexImage2D);
++    PROC(glCompressedTexImage3D);
++    PROC(glCompressedTexSubImage2D);
++    PROC(glCompressedTexSubImage3D);
++    PROC(glCopyTexImage2D);
++    PROC(glCopyTexSubImage2D);
++    PROC(glCopyTexSubImage3D);
++    PROC(glCreateProgram);
++    PROC(glCreateShader);
++    PROC(glCullFace);
++    PROC(glDeleteBuffers);
++    PROC(glDeleteFramebuffers);
++    PROC(glDeleteProgram);
++    PROC(glDeleteQueries);
++    PROC(glDeleteRenderbuffers);
++    PROC(glDeleteShader);
++    PROC(glDeleteTextures);
++    PROC(glDeleteVertexArrays);
++    PROC(glDepthFunc);
++    PROC(glDepthMask);
++    PROC(glDepthRange);
++    PROC(glDepthRangef);
++    PROC(glDetachShader);
++    PROC(glDisable);
++    PROC(glDisableVertexAttribArray);
++    PROC(glDrawArrays);
++    PROC(glDrawBuffer);
++    PROC(glDrawBuffers);
++    PROC(glDrawElements);
++    PROC(glEnable);
++    PROC(glEnableVertexAttribArray);
++    PROC(glEndQuery);
++    PROC(glFinish);
++    PROC(glFlush);
++    PROC(glFramebufferRenderbuffer);
++    PROC(glFramebufferTexture1D);
++    PROC(glFramebufferTexture2D);
++    PROC(glFramebufferTexture3D);
++    PROC(glFramebufferTextureLayer);
++    PROC(glGenBuffers);
++    PROC(glGenFramebuffers);
++    PROC(glGenQueries);
++    PROC(glGenRenderbuffers);
++    PROC(glGenTextures);
++    PROC(glGenVertexArrays);
++    PROC(glGenerateMipmap);
++    PROC(glGetActiveAttrib);
++    PROC(glGetActiveUniform);
++    PROC(glGetActiveUniformBlockName);
++    PROC(glGetActiveUniformBlockiv);
++    PROC(glGetActiveUniformName);
++    PROC(glGetActiveUniformsiv);
++    PROC(glGetAttachedShaders);
++    PROC(glGetAttribLocation);
++    PROC(glGetBooleanv);
++    PROC(glGetCompressedTexImage);
++    PROC(glGetDoublev);
++    PROC(glGetError);
++    PROC(glGetFloatv);
++    PROC(glGetFramebufferAttachmentParameteriv);
++    PROC(glGetIntegeri_v);
++    PROC(glGetIntegerv);
++    PROC(glGetProgramInfoLog);
++    PROC(glGetProgramiv);
++    PROC(glGetQueryObjectiv);
++    PROC(glGetQueryObjectuiv);
++    PROC(glGetQueryiv);
++    PROC(glGetRenderbufferParameteriv);
++    PROC(glGetShaderInfoLog);
++    PROC(glGetShaderSource);
++    PROC(glGetShaderiv);
++    PROC(glGetString);
++    PROC(glGetStringi);
++    PROC(glGetTexImage);
++    PROC(glGetTexLevelParameterfv);
++    PROC(glGetTexLevelParameteriv);
++    PROC(glGetTexParameterfv);
++    PROC(glGetTexParameteriv);
++    PROC(glGetUniformBlockIndex);
++    PROC(glGetUniformIndices);
++    PROC(glGetUniformLocation);
++    PROC(glGetUniformfv);
++    PROC(glGetUniformiv);
++    PROC(glGetVertexAttribPointerv);
++    PROC(glGetVertexAttribdv);
++    PROC(glGetVertexAttribfv);
++    PROC(glGetVertexAttribiv);
++    PROC(glHint);
++    PROC(glIsBuffer);
++    PROC(glIsEnabled);
++    PROC(glIsFramebuffer);
++    PROC(glIsQuery);
++    PROC(glIsRenderbuffer);
++    PROC(glLinkProgram);
++    PROC(glMapBuffer);
++    PROC(glPixelStorei);
++    PROC(glPointSize);
++    PROC(glPolygonMode);
++    PROC(glPolygonOffset);
++    PROC(glReadBuffer);
++    PROC(glReadPixels);
++    PROC(glRenderbufferStorage);
++    PROC(glRenderbufferStorageMultisample);
++    PROC(glSampleCoverage);
++    PROC(glScissor);
++    PROC(glShaderSource);
++    PROC(glStencilFunc);
++    PROC(glStencilMask);
++    PROC(glStencilOp);
++    PROC(glTexImage2D);
++    PROC(glTexImage3D);
++    PROC(glTexParameterf);
++    PROC(glTexParameterfv);
++    PROC(glTexParameteri);
++    PROC(glTexSubImage2D);
++    PROC(glTexSubImage3D);
++    PROC(glUniform1f);
++    PROC(glUniform1fv);
++    PROC(glUniform1i);
++    PROC(glUniform1iv);
++    PROC(glUniform2f);
++    PROC(glUniform2fv);
++    PROC(glUniform2i);
++    PROC(glUniform2iv);
++    PROC(glUniform3f);
++    PROC(glUniform3fv);
++    PROC(glUniform3i);
++    PROC(glUniform3iv);
++    PROC(glUniform4f);
++    PROC(glUniform4fv);
++    PROC(glUniform4i);
++    PROC(glUniform4iv);
++    PROC(glUniformBlockBinding);
++    PROC(glUniformMatrix2fv);
++    PROC(glUniformMatrix3fv);
++    PROC(glUniformMatrix4fv);
++    PROC(glUnmapBuffer);
++    PROC(glUseProgram);
++    PROC(glValidateProgram);
++    PROC(glVertexAttrib1d);
++    PROC(glVertexAttrib1dv);
++    PROC(glVertexAttrib1f);
++    PROC(glVertexAttrib1fv);
++    PROC(glVertexAttrib1s);
++    PROC(glVertexAttrib1sv);
++    PROC(glVertexAttrib2d);
++    PROC(glVertexAttrib2dv);
++    PROC(glVertexAttrib2f);
++    PROC(glVertexAttrib2fv);
++    PROC(glVertexAttrib2s);
++    PROC(glVertexAttrib2sv);
++    PROC(glVertexAttrib3d);
++    PROC(glVertexAttrib3dv);
++    PROC(glVertexAttrib3f);
++    PROC(glVertexAttrib3fv);
++    PROC(glVertexAttrib3s);
++    PROC(glVertexAttrib3sv);
++    PROC(glVertexAttrib4Nbv);
++    PROC(glVertexAttrib4Niv);
++    PROC(glVertexAttrib4Nsv);
++    PROC(glVertexAttrib4Nub);
++    PROC(glVertexAttrib4Nubv);
++    PROC(glVertexAttrib4Nuiv);
++    PROC(glVertexAttrib4Nusv);
++    PROC(glVertexAttrib4bv);
++    PROC(glVertexAttrib4d);
++    PROC(glVertexAttrib4dv);
++    PROC(glVertexAttrib4f);
++    PROC(glVertexAttrib4fv);
++    PROC(glVertexAttrib4iv);
++    PROC(glVertexAttrib4s);
++    PROC(glVertexAttrib4sv);
++    PROC(glVertexAttrib4ubv);
++    PROC(glVertexAttrib4uiv);
++    PROC(glVertexAttrib4usv);
++    PROC(glVertexAttribPointer);
++    PROC(glViewport);
++#undef PROC
++    return NULL;
++}
++void VID_BuildJoyState(vid_joystate_t *joy) { memset(joy, 0, sizeof *joy); }
++
++static void keyboard(unsigned code, qbool down) {
++    static const char plain[] = "  1234567890-=  qwertyuiop[]  asdfghjkl;'\x60 \\zxcvbnm,./";
++    static const char upper[] = "  !@#$%^&*()_+  QWERTYUIOP{}  ASDFGHJKL:\"~ |ZXCVBNM<>?";
++    static const int special[256] = {
++        [1]=K_ESCAPE, [14]=K_BACKSPACE, [15]=K_TAB, [28]=K_ENTER,
++        [29]=K_CTRL, [42]=K_SHIFT, [54]=K_SHIFT, [56]=K_ALT, [57]=' ',
++        [200]=K_UPARROW, [203]=K_LEFTARROW, [205]=K_RIGHTARROW, [208]=K_DOWNARROW
++    };
++    int key = special[code], ascii = code == 57 ? ' ' : 0;
++    if (key == K_SHIFT) {
++        unsigned bit = code == 42 ? 1 : 2;
++        shifts = down ? shifts | bit : shifts & ~bit;
++        if (!down && shifts) return;
++    }
++    if (code >= 59 && code <= 68) key = K_F1 + code - 59;
++    if (code == 87 || code == 88) key = K_F11 + code - 87;
++    if (!key && code < sizeof plain && plain[code] > ' ') {
++        key = plain[code];
++        ascii = shifts ? upper[code] : key;
++    }
++    if (key) Key_Event(key, down ? ascii : 0, down);
++}
++void Sys_SDL_HandleEvents(void) {
++    struct quartz_event e;
++    if (!opened) return;
++    for (int i=0; i<128; ++i) {
++        int result = quartz_poll(&e);
++        if (!result) break;
++        if (result < 0 || e.kind == 3) { host.state = host_shutdown; break; }
++        if (e.kind == 4) {
++            Key_ReleaseAll();
++            buttons = shifts = dx = dy = 0;
++            captured = vid_activewindow = false;
++            continue;
++        }
++        vid_activewindow = true;
++        if (e.kind == 1) keyboard(e.key, e.down);
++        if (e.kind == 2) {
++            dx += e.dx;
++            dy += e.dy;
++            for (int b=0; b<3; ++b)
++                if ((buttons ^ e.buttons) & (1u << b))
++                    Key_Event(K_MOUSE1+b, 0, !!(e.buttons & (1u << b)));
++            buttons = e.buttons;
++        }
++    }
++}
++void IN_Move(void) {
++    qbool grab = vid_activewindow && vid_mouse.integer && key_dest == key_game
++        && !key_consoleactive && !cl.csqc_wantsmousemove;
++    if (grab != captured && !quartz_capture(grab)) captured = grab;
++    in_mouse_x = grab ? dx : 0;
++    in_mouse_y = grab ? dy : 0;
++    if (!grab) {
++        in_windowmouse_x = bound(0, in_windowmouse_x + dx, vid.mode.width-1);
++        in_windowmouse_y = bound(0, in_windowmouse_y + dy, vid.mode.height-1);
++    }
++    dx = dy = 0;
++}

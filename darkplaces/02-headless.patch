@@ -1,0 +1,213 @@
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..587f490
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,11 @@
++include makefile.inc
++objects := $(OBJ_COMMON) $(OBJ_MENU) $(OBJ_SND_COMMON) cap_avi.o cap_ogg.o builddate.o \
++           thread_quartz.o sys_quartz.o snd_quartz.o vid_null.o check-headless.o
++quartz_flags := -DQUARTZ_CHECK -DNO_BUILD_TIMESTAMPS -DCONFIG_MENU -DCONFIG_VIDEO_CAPTURE \
++                -std=gnu11 -U__linux__ -U__linux -Ulinux -U__unix__ -U__unix \
++                -Werror=implicit-function-declaration -I.
++
++darkplaces: $(addprefix q-,$(objects))
++	$(CC) -Wl,--wrap=Host_Shutdown $^ $(LDFLAGS) -o $@
++q-%.o: %.c
++	$(CC) $(CFLAGS) $(quartz_flags) -c $< -o $@
+diff --git a/app.imports b/app.imports
+new file mode 100644
+index 0000000..3790441
+--- /dev/null
++++ b/app.imports
+@@ -0,0 +1,3 @@
++out terminal 1 write required
++time clock 1 read required
++assets directory 1 read required
+diff --git a/check-headless.c b/check-headless.c
+new file mode 100644
+index 0000000..cce6578
+--- /dev/null
++++ b/check-headless.c
+@@ -0,0 +1,11 @@
++// Only for the upstream dedicated-server backend.
++#include "quakedef.h"
++vid_mode_t VID_GetDesktopMode(void) { return (vid_mode_t){0}; }
++
++// Confirm that startup scripts did not exit during initialization.
++void __real_Host_Shutdown(void);
++void __wrap_Host_Shutdown(void) {
++    unsigned frames = host.framecount;
++    __real_Host_Shutdown();
++    printf("QUARTZ-SHUTDOWN frames=%u\n", frames);
++}
+diff --git a/snd_quartz.c b/snd_quartz.c
+new file mode 100644
+index 0000000..7da5f26
+--- /dev/null
++++ b/snd_quartz.c
+@@ -0,0 +1,38 @@
++#include "darkplaces.h"
++#include "snd_main.h"
++#include <quartz.h>
++
++// The main thread owns the mixer. Each accepted period is 10 ms of stereo PCM.
++enum { PERIOD = 480 };
++static unsigned submitted;
++
++qbool SndSys_Init(snd_format_t *fmt) {
++    if (!quartz_has_audio()) return false;
++    snd_threaded = false;
++    *fmt = (snd_format_t){48000, 2, 2};
++    snd_renderbuffer = Snd_CreateRingBuffer(fmt, 32 * PERIOD, NULL);
++    submitted = 0;
++    return snd_renderbuffer != NULL;
++}
++void SndSys_Shutdown(void) {
++    if (!snd_renderbuffer) return;
++    Mem_Free(snd_renderbuffer->ring);
++    Mem_Free(snd_renderbuffer);
++    snd_renderbuffer = NULL;
++}
++void SndSys_Submit(void) {
++    snd_ringbuffer_t *b = snd_renderbuffer;
++    while (b && b->endframe - b->startframe >= PERIOD) {
++        unsigned pos = b->startframe % b->maxframes;
++        short block[PERIOD][2];
++        unsigned first = min(PERIOD, b->maxframes - pos);
++        memcpy(block, b->ring + pos * 4, first * 4);
++        if (first < PERIOD) memcpy(block + first, b->ring, (PERIOD - first) * 4);
++        if (quartz_audio(block) != 1) break;
++        b->startframe += PERIOD;
++        submitted += PERIOD;
++    }
++}
++unsigned SndSys_GetSoundTime(void) { return submitted; }
++qbool SndSys_LockRenderBuffer(void) { return true; }
++void SndSys_UnlockRenderBuffer(void) {}
+diff --git a/sys_quartz.c b/sys_quartz.c
+new file mode 100644
+index 0000000..e3ed429
+--- /dev/null
++++ b/sys_quartz.c
+@@ -0,0 +1,29 @@
++// The hook names belong to DarkPlaces. No SDL library is linked.
++#include "darkplaces.h"
++#include <time.h>
++#include <sys/time.h>
++
++qbool sys_supportsdlgetticks = true;
++void Sys_SDL_Init(void) {}
++void Sys_SDL_Shutdown(void) {}
++char *Sys_SDL_GetClipboardData(void) { return NULL; }
++void Sys_SDL_Dialog(const char *title, const char *message) {
++    fprintf(stderr,"%s: %s\n",title,message);
++}
++unsigned Sys_SDL_GetTicks(void) {
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts)) Sys_Error("Missing monotonic clock");
++    return (unsigned)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
++}
++void Sys_SDL_Delay(unsigned ms) {
++    struct timeval delay = {ms / 1000, (ms % 1000) * 1000};
++    select(0, NULL, NULL, NULL, &delay);
++}
++int main(void) {
++    char *args[] = {"darkplaces", "-xonotic", "-basedir", "assets", "-userdir", "saves",
++#ifdef QUARTZ_CHECK
++        "-dedicated", "-readonly", "+quit",
++#endif
++        NULL};
++    return Sys_Main(sizeof args / sizeof args[0] - 1, args);
++}
+diff --git a/thread_quartz.c b/thread_quartz.c
+new file mode 100644
+index 0000000..ee4d66c
+--- /dev/null
++++ b/thread_quartz.c
+@@ -0,0 +1,85 @@
++// DarkPlaces platform adapter. The Quartz C11 implementation owns scheduling.
++#include <threads.h>
++#include <stdlib.h>
++#include "thread.h"
++
++#define SITE const char *file, int line
++
++int Thread_Init(void) { return 0; }
++void Thread_Shutdown(void) {}
++qbool Thread_HasThreads(void) { return true; }
++
++void *_Thread_CreateMutex(SITE) {
++    mtx_t *m = malloc(sizeof *m);
++    if (m && mtx_init(m, mtx_recursive)) { free(m); return NULL; }
++    return m;
++}
++void _Thread_DestroyMutex(void *m, SITE) { mtx_destroy(m); free(m); }
++int _Thread_LockMutex(void *m, SITE) { return mtx_lock(m); }
++int _Thread_UnlockMutex(void *m, SITE) { return mtx_unlock(m); }
++
++void *_Thread_CreateCond(SITE) {
++    cnd_t *c = malloc(sizeof *c);
++    if (c && cnd_init(c)) { free(c); return NULL; }
++    return c;
++}
++void _Thread_DestroyCond(void *c, SITE) { cnd_destroy(c); free(c); }
++int _Thread_CondWait(void *c, void *m, SITE) { return cnd_wait(c, m); }
++int _Thread_CondBroadcast(void *c, SITE) { return cnd_broadcast(c); }
++int _Thread_CondSignal(void *c, SITE) { return cnd_signal(c); }
++
++void *_Thread_CreateThread(int (*fn)(void *), void *arg, SITE) {
++    thrd_t *id = malloc(sizeof *id);
++    if (id && thrd_create(id, fn, arg)) { free(id); return NULL; }
++    return id;
++}
++int _Thread_WaitThread(void *thread, int fallback, SITE) {
++    int result;
++    if (!thread || thrd_join(*(thrd_t *)thread, &result)) return fallback;
++    free(thread);
++    return result;
++}
++
++typedef struct {
++    mtx_t lock;
++    cnd_t ready;
++    unsigned count, waiting, round;
++} barrier;
++
++void *_Thread_CreateBarrier(unsigned count, SITE) {
++    if (!count) return NULL;
++    barrier *b = calloc(1, sizeof *b);
++    if (!b) return NULL;
++    if (mtx_init(&b->lock, mtx_plain)) { free(b); return NULL; }
++    if (cnd_init(&b->ready)) { mtx_destroy(&b->lock); free(b); return NULL; }
++    b->count = count;
++    return b;
++}
++void _Thread_WaitBarrier(void *ptr, SITE) {
++    barrier *b = ptr;
++    mtx_lock(&b->lock);
++    unsigned round = b->round;
++    if (++b->waiting == b->count) {
++        b->waiting = 0;
++        ++b->round;
++        cnd_broadcast(&b->ready);
++    } else {
++        while (round == b->round) cnd_wait(&b->ready, &b->lock);
++    }
++    mtx_unlock(&b->lock);
++}
++void _Thread_DestroyBarrier(void *ptr, SITE) {
++    barrier *b = ptr;
++    cnd_destroy(&b->ready);
++    mtx_destroy(&b->lock);
++    free(b);
++}
++
++int _Thread_AtomicGet(Thread_Atomic *a, SITE) { return __atomic_load_n(&a->value, __ATOMIC_SEQ_CST); }
++int _Thread_AtomicSet(Thread_Atomic *a, int v, SITE) { return __atomic_exchange_n(&a->value, v, __ATOMIC_SEQ_CST); }
++int _Thread_AtomicAdd(Thread_Atomic *a, int v, SITE) { return __atomic_fetch_add(&a->value, v, __ATOMIC_SEQ_CST); }
++void _Thread_AtomicIncRef(Thread_Atomic *a, SITE) { Thread_AtomicAdd(a, 1); }
++qbool _Thread_AtomicDecRef(Thread_Atomic *a, SITE) { return Thread_AtomicAdd(a, -1) == 1; }
++qbool _Thread_AtomicTryLock(Thread_SpinLock *p, SITE) { return !__atomic_exchange_n(p, 1, __ATOMIC_ACQUIRE); }
++void _Thread_AtomicLock(Thread_SpinLock *p, SITE) { while (!Thread_AtomicTryLock(p)) thrd_yield(); }
++void _Thread_AtomicUnlock(Thread_SpinLock *p, SITE) { __atomic_store_n(p, 0, __ATOMIC_RELEASE); }

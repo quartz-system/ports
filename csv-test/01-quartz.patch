@@ -1,0 +1,13 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -883,3 +883,6 @@
+ # Tell versions [3.59,3.63) of GNU make to not export all variables.
+ # Otherwise a system limit (for SysV at least) may be exceeded.
+ .NOEXPORT:
++
++csv-test: test_csv.c libcsv.c csv.h
++	$(CC) $(CFLAGS) test_csv.c libcsv.c $(LDFLAGS) -o $@
+--- /dev/null
++++ b/app.imports
+@@ -0,0 +1 @@
++out terminal 1 write required

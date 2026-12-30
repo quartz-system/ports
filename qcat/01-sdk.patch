@@ -1,0 +1,34 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e444883..06f7507 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,13 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "libquartz"
++version = "0.1.0"
++
+ [[package]]
+ name = "qcat"
+ version = "0.1.0"
++dependencies = [
++ "libquartz",
++]
+diff --git a/Cargo.toml b/Cargo.toml
+index e35d990..eb161b9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -6,3 +6,11 @@ edition = "2024"
+ [[bin]]
+ name = "qcat"
+ path = "main.rs"
++
++[dependencies]
++libquartz = { path = "../sdk" }
++
++[profile.release]
++lto = true
++opt-level = "s"
++panic = "abort"

@@ -1,0 +1,217 @@
+diff --git a/fs.c b/fs.c
+index 16d4660..b78cec3 100644
+--- a/fs.c
++++ b/fs.c
+@@ -32,7 +32,6 @@
+ # include <sys/stat.h>
+ # include <share.h>
+ #else
+-# include <pwd.h>
+ # include <sys/stat.h>
+ # include <unistd.h>
+ #endif
+@@ -2200,7 +2199,7 @@ static void FS_Init_Dir (void)
+ 		GetCurrentDirectoryW(sizeof(fs_basedirw) / sizeof(*fs_basedirw), fs_basedirw);
+ 		NARROW(fs_basedirw, fs_basedir);
+ 	#else
+-		getcwd(fs_basedir, sizeof(fs_basedir));
++		dp_strlcpy(fs_basedir, "assets", sizeof(fs_basedir));
+ 	#endif
+ #endif
+ 	}
+@@ -2445,20 +2444,8 @@ static filedesc_t FS_SysOpenFiledesc(const char *filepath, const char *mode, qbo
+ 	handle = _wsopen(filepathw, mod | opt, (dolock ? ((mod == O_RDONLY) ? _SH_DENYRD : _SH_DENYRW) : _SH_DENYNO), _S_IREAD | _S_IWRITE);
+ #  endif
+ # else
++	if (dolock) return FILEDESC_INVALID; // No advisory locks on chert.
+ 	handle = open(filepath, mod | opt, 0666);
+-	if(handle >= 0 && dolock)
+-	{
+-		struct flock l;
+-		l.l_type = ((mod == O_RDONLY) ? F_RDLCK : F_WRLCK);
+-		l.l_whence = SEEK_SET;
+-		l.l_start = 0;
+-		l.l_len = 0;
+-		if(fcntl(handle, F_SETLK, &l) == -1)
+-		{
+-			FILEDESC_CLOSE(handle);
+-			handle = -1;
+-		}
+-	}
+ # endif
+ #endif
+ 
+diff --git a/image_png.c b/image_png.c
+index 6b226af..38d9f29 100644
+--- a/image_png.c
++++ b/image_png.c
+@@ -511,15 +511,7 @@ qbool PNG_SaveImage_preflipped (const char *filename, int width, int height, qbo
+ 
+ 	// NOTE: this relies on jmp_buf being the first thing in the png structure
+ 	// created by libpng! (this is correct for libpng 1.2.x)
+-#ifdef WIN64
+-	if (setjmp((_JBTYPE *)png))
+-#elif defined(MACOSX) || defined(WIN32)
+-	if (setjmp((int *)png))
+-#elif defined(__ANDROID__)
+-	if (setjmp((long *)png))
+-#else
+-	if (setjmp((struct __jmp_buf_tag *)png))
+-#endif
++	if (setjmp(qpng_jmpbuf(png)))
+ 	{
+ 		qpng_destroy_write_struct(&png, &pnginfo);
+ 		return false;
+diff --git a/sv_main.c b/sv_main.c
+index 5fded4c..ce20935 100644
+--- a/sv_main.c
++++ b/sv_main.c
+@@ -2546,7 +2546,7 @@ double SV_Frame(double time)
+ 			reporting = true;
+ 		// bones_was_here: intermission_running isn't declared in dpdefs, but it's used by
+ 		// id1 Quake, all Quake mods (afaict), Nexuiz and Xonotic.
+-		else if (cls.state == ca_dedicated && !PRVM_serverglobalfloat(intermission_running))
++		else if (cls.state == ca_dedicated && sv.active && !PRVM_serverglobalfloat(intermission_running))
+ 		{
+ 			// Report lag if there's players, so they know it wasn't the network or their machine
+ 			for (i = 0; i < svs.maxclients; ++i)
+diff --git a/sys_shared.c b/sys_shared.c
+index 9b25fd1..35a3232 100644
+--- a/sys_shared.c
++++ b/sys_shared.c
+@@ -4,7 +4,6 @@
+ # endif
+ #endif
+ 
+-#define SUPPORTDLL
+ 
+ #ifdef WIN32
+ # include <windows.h>
+@@ -31,7 +30,6 @@
+ # endif
+ #endif
+ 
+-#include <signal.h>
+ 
+ #include "quakedef.h"
+ #include "taskqueue.h"
+@@ -122,7 +120,7 @@ qbool Sys_LoadSelf(dllhandle_t *handle)
+ #ifdef WIN32
+ 	dllhandle = LoadLibrary (NULL);
+ #else
+-	dllhandle = dlopen (NULL, RTLD_NOW | RTLD_GLOBAL);
++	return false; // No ambient dynamic loader.
+ #endif
+ 	*handle = dllhandle;
+ 	return true;
+@@ -345,7 +343,7 @@ static void Sys_UpdateOutFD_c(cvar_t *var)
+ 	{
+ 		case 0: sys.outfd = -1; break;
+ 		default:
+-		case 1: sys.outfd = fileno(stdout); break;
++		case 1: sys.outfd = 1; break;
+ 		case 2: sys.outfd = fileno(stderr); break;
+ 	}
+ }
+@@ -622,16 +620,6 @@ void Sys_Print(const char *text, size_t textlen)
+ #else
+ 	if(sys.outfd < 0)
+ 		return;
+-  #ifndef WIN32
+-	// BUG: for some reason, NDELAY also affects stdout (1) when used on stdin (0).
+-	// this is because both go to /dev/tty by default!
+-	{
+-		int origflags = fcntl(sys.outfd, F_GETFL, 0);
+-		if (sys_stdout_blocks.integer)
+-			fcntl(sys.outfd, F_SETFL, origflags & ~O_NONBLOCK);
+-  #else
+-    #define write _write
+-  #endif
+ 		while(*text && textlen)
+ 		{
+ 			fs_offset_t written = (fs_offset_t)write(sys.outfd, text, textlen);
+@@ -640,11 +628,6 @@ void Sys_Print(const char *text, size_t textlen)
+ 			text += written;
+ 			textlen -= written;
+ 		}
+-  #ifndef WIN32
+-		if (sys_stdout_blocks.integer)
+-			fcntl(sys.outfd, F_SETFL, origflags);
+-	}
+-  #endif
+ 	//fprintf(stdout, "%s", text);
+ #endif
+ }
+@@ -701,13 +684,6 @@ char *Sys_ConsoleInput(void)
+ 		}
+ 	}
+ #else
+-	fd_set fdset;
+-	struct timeval timeout = { .tv_sec = 0, .tv_usec = 0 };
+-
+-	FD_ZERO(&fdset);
+-	FD_SET(fileno(stdin), &fdset);
+-	if (select(1, &fdset, NULL, NULL, &timeout) != -1 && FD_ISSET(fileno(stdin), &fdset))
+-		return fgets(text, sizeof(text), stdin);
+ #endif
+ 	return NULL;
+ }
+@@ -732,9 +708,6 @@ void Sys_Error (const char *error, ...)
+ 
+ 	// set output to blocking stderr
+ 	sys.outfd = fileno(stderr);
+-#ifndef WIN32
+-	fcntl(sys.outfd, F_SETFL, fcntl(sys.outfd, F_GETFL, 0) & ~O_NONBLOCK);
+-#endif
+ 
+ 	va_start (argptr,error);
+ 	dpvsnprintf (string, sizeof (string), error, argptr);
+@@ -964,6 +937,7 @@ void Sys_MakeProcessMean (void)
+ #endif
+ 
+ 
++#ifdef SUPPORT_SIGNALS
+ static const char *Sys_SigDesc(int sig)
+ {
+ 	switch (sig)
+@@ -1104,6 +1078,7 @@ static void Sys_InitSignals(void)
+ 	signal(SIGPIPE, Sys_HandleSignal);
+ #endif
+ }
++#endif
+ 
+ // Cloudwalk: Most overpowered function declaration...
+ static inline double Sys_UpdateTime (double newtime, double oldtime)
+@@ -1190,12 +1165,6 @@ int Sys_Main(int argc, char *argv[])
+ 	// too early for Cvar_SetQuick
+ 	sys_stdout.value = sys_stdout.integer = atoi(sys_stdout.string);
+ 	Sys_UpdateOutFD_c(&sys_stdout);
+-#ifndef WIN32
+-	fcntl(fileno(stdin), F_SETFL, fcntl(fileno(stdin), F_GETFL, 0) | O_NONBLOCK);
+-	// stdout/stderr will be set to blocking in Sys_Print() if so configured, or during a fatal error.
+-	fcntl(fileno(stdout), F_SETFL, fcntl(fileno(stdout), F_GETFL, 0) | O_NONBLOCK);
+-	fcntl(fileno(stderr), F_SETFL, fcntl(fileno(stderr), F_GETFL, 0) | O_NONBLOCK);
+-#endif
+ 
+ 	sys.selffd = -1;
+ 	Sys_ProvideSelfFD(); // may call Con_Printf() so must be after sys.outfd is set
+@@ -1204,7 +1173,6 @@ int Sys_Main(int argc, char *argv[])
+ 	Sys_AllowProfiling(true);
+ #endif
+ 
+-	Sys_InitSignals();
+ 
+ #ifdef WIN32
+ 	Sys_SetTimerResolution();
+diff --git a/vid_null.c b/vid_null.c
+index 0ec517c..c31cb30 100644
+--- a/vid_null.c
++++ b/vid_null.c
+@@ -19,7 +19,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ 
+ #include "quakedef.h"
+ 
+-#include <signal.h>
+ 
+ int cl_available = false;
+ 
