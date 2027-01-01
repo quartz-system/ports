@@ -1,0 +1,12 @@
+diff --git a/fs.c b/fs.c
+--- a/fs.c
++++ b/fs.c
+@@ -2922,7 +2922,7 @@
+ 		return NULL;
+ 	}
+ 
+-	dpsnprintf (real_path, sizeof (real_path), "%s/%s", fs_gamedir, filepath); // this is never a vpack
++	dpsnprintf (real_path, sizeof (real_path), "%s%s", fs_gamedir, filepath); // this is never a vpack
+ 
+ 	// If the file is opened in "write", "append", or "read/write" mode,
+ 	// create directories up to the file.

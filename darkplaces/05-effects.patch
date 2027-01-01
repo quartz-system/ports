@@ -1,0 +1,21 @@
+diff --git a/snd_mem.c b/snd_mem.c
+--- a/snd_mem.c
++++ b/snd_mem.c
+@@ -110,6 +110,17 @@
+ 
+ 	SCR_PushLoadingScreen(sfx->name, 1);
+ 
++	// The offline packer supplies PCM copies of Vorbis effects.
++	len = strlen(sfx->name);
++	if (len >= 4 && !strcasecmp(sfx->name + len - 4, ".ogg"))
++	{
++		dpsnprintf(namebuffer, sizeof(namebuffer), "%s%s",
++		           strncasecmp(sfx->name, "sound/", 6) ? "sound/" : "", sfx->name);
++		memcpy(namebuffer + strlen(namebuffer) - 3, "wav", 4);
++		if (S_LoadWavFile(namebuffer, sfx))
++			goto loaded;
++	}
++
+ 	// LadyHavoc: if the sound filename does not begin with sound/, try adding it
+ 	if (strncasecmp(sfx->name, "sound/", 6))
+ 	{

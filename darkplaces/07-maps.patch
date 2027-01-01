@@ -1,0 +1,77 @@
+diff --git a/libcurl.c b/libcurl.c
+--- a/libcurl.c
++++ b/libcurl.c
+@@ -1431,7 +1431,7 @@
+ 	const char *url;
+ 	const char *name = 0;
+ 
+-	if(!curl_dll)
++	if(!curl_dll && !cls.netcon)
+ 	{
+ 		Con_Print("libcurl DLL not found, this command is inactive.\n");
+ 		return;
+@@ -1549,6 +1549,51 @@
+ 	}
+ 
+ needthefile:
++	// Resolve only pinned packs. The host independently checks the digest.
++	if(!curl_dll)
++	{
++		if(cls.netcon && forthismap && loadtype == LOADTYPE_PAK && host.state < host_shutdown &&
++		   !strchr(url, '\n') && !strchr(url, '\r') && strlen(url) < 1024)
++		{
++			char needle[1028], path[96];
++			char *approved = (char *)FS_LoadFile("quartz-maps.txt", tempmempool, true, NULL);
++			dpsnprintf(needle, sizeof(needle), "\n%s\n", url);
++			const char *key = approved ? strstr(approved, needle) : NULL;
++			if(key) key += strlen(needle);
++			if(key && strlen(key) >= 64)
++			{
++				int k;
++				for(k = 0; k < 64 && strchr("0123456789abcdef", key[k]); ++k) {}
++				if(k == 64 && key[k] == '\n')
++				{
++					dpsnprintf(path, sizeof(path), "assets/import/%.64s.pk3", key);
++					if(FS_AddPack(path, NULL, true, false))
++					{
++						Con_Printf("Mounted approved map %s\n", path);
++						FILE *file = fopen(path, "rb");
++						if(file)
++						{
++							fseek(file, 0, SEEK_END);
++							long size = ftell(file);
++							if(size > 0 && size <= 64 * 1024 * 1024 && !fseek(file, 0, SEEK_SET))
++							{
++								unsigned char *bytes = Mem_Alloc(tempmempool, size);
++								if(fread(bytes, 1, size, file) == (size_t)size)
++									FS_WriteFile(path + 14, bytes, size);
++								Mem_Free(bytes);
++							}
++							fclose(file);
++						}
++					}
++				}
++			}
++			else
++				Con_Print("Map is absent from the approved catalog.\n");
++			if(approved)
++				Mem_Free(approved);
++		}
++		return;
++	}
+ 	Curl_Begin_ToFile(url, maxspeed, name, loadtype, forthismap);
+ }
+ 
+diff --git a/fs.c b/fs.c
+--- a/fs.c
++++ b/fs.c
+@@ -1339,6 +1339,9 @@
+ 
+ 	if(already_loaded)
+ 		*already_loaded = false;
++
++	if(!strncmp(pakfile, "assets/import/", 14) && !strchr(pakfile + 14, '/'))
++		return FS_AddPack_Fullpath(pakfile, pakfile + 14, already_loaded, keep_plain_dirs, dlcache);
+ 
+ 	// then find the real name...
+ 	search = FS_FindFile(pakfile, &index, NULL, true);

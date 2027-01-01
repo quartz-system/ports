@@ -1,0 +1,21 @@
+diff --git a/jpeg.c b/jpeg.c
+--- a/jpeg.c
++++ b/jpeg.c
+@@ -605,6 +605,17 @@
+ */
+ unsigned char* JPEG_LoadImage_BGRA (const unsigned char *f, int filesize, int *miplevel)
+ {
++#ifndef QUARTZ_CHECK
++    extern unsigned char *quartz_jpeg_bgra(const unsigned char *, size_t, int *, int *);
++    if (filesize <= 0) return NULL;
++    unsigned char *pixels = quartz_jpeg_bgra(f, filesize, &image_width, &image_height);
++    if (!pixels) return NULL;
++    size_t bytes = (size_t)image_width * image_height * 4;
++    unsigned char *result = Mem_Alloc(tempmempool, bytes);
++    if (result) memcpy(result, pixels, bytes);
++    free(pixels);
++    return result;
++#endif
+ 	struct jpeg_decompress_struct cinfo;
+ 	struct jpeg_error_mgr jerr;
+ 	unsigned char *image_buffer = NULL, *scanline = NULL;

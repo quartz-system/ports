@@ -24,7 +24,7 @@ diff --git a/app.imports b/app.imports
 index 3790441..cf0bce3 100644
 --- a/app.imports
 +++ b/app.imports
-@@ -1,3 +1,7 @@
+@@ -1,3 +1,8 @@
  out terminal 1 write required
  time clock 1 read required
  assets directory 1 read required
@@ -32,6 +32,7 @@ index 3790441..cf0bce3 100644
 +controls input 1 duplex optional
 +sound audio 1 write optional
 +saves directory 1 edit optional
++udp datagram 1 duplex optional
 diff --git a/fs.c b/fs.c
 index b78cec3..928fcf7 100644
 --- a/fs.c
@@ -187,7 +188,7 @@ new file mode 100644
 index 0000000..5800bcd
 --- /dev/null
 +++ b/vid_quartz.c
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,338 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "quakedef.h"
 +#include <quartz.h>
@@ -491,6 +492,11 @@ index 0000000..5800bcd
 +        int result = quartz_poll(&e);
 +        if (!result) break;
 +        if (result < 0 || e.kind == 3) { host.state = host_shutdown; break; }
++        if (e.kind == 5) {
++            vid.mode.width = e.dx;
++            vid.mode.height = e.dy;
++            continue;
++        }
 +        if (e.kind == 4) {
 +            Key_ReleaseAll();
 +            buttons = shifts = dx = dy = 0;
